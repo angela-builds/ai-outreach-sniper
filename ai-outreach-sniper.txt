@@ -1,0 +1,328 @@
+// ============================================================
+// 🔧 設定區 — 只需修改這裡
+// ============================================================
+const PAIN_POINT_DB_ID = ''; // ⚠️ 填入你的 Pain_Point_DB 試算表 ID
+const GEMINI_API_KEY   = ''; // ⚠️ 填入你的 Gemini API Key
+const GEMINI_MODEL     = 'gemini-2.5-flash'; // 🌟 確保使用能成功執行的模型版本
+
+// ============================================================
+// 🚀 主程式：狙擊手模式自動發信系統
+// ============================================================
+function generateEmails() {
+  const ss            = SpreadsheetApp.getActiveSpreadsheet();
+  const customerSheet = ss.getSheetByName('Customer_List');
+  const productSheet  = ss.getSheetByName('Product_Master');
+  const companySheet  = ss.getSheetByName('Company_Profile');
+
+  const painSS    = SpreadsheetApp.openById(PAIN_POINT_DB_ID);
+  const painSheet = painSS.getSheetByName('Pain_Point_DB');
+
+  const customers = sheetToObjects(customerSheet);
+  const pains     = sheetToObjects(painSheet);
+  const products  = sheetToObjects(productSheet);
+  const company   = sheetToObjects(companySheet)[0];
+
+  // 公司背景（只給 AI 參考，不輸出進信件）
+  const companyContext = [
+    `Brand: ${company['Brand_Name']}`,
+    `Core Business: ${company['Core_Business']}`,
+    `Manufacturing: ${company['Manufacturing_Value']}`,
+    `ODM/OEM: ${company['ODM_OEM_Strength']}`
+  ].join('\n');
+
+  // 取得欄位位置
+  const headers        = customerSheet.getRange(1, 1, 1, customerSheet.getLastColumn()).getValues()[0];
+  const statusCol      = headers.indexOf('Status') + 1;
+  const emailOutputCol = headers.indexOf('Email_Output') + 1;
+
+  customers.forEach((customer, index) => {
+    if (customer['Status'] !== 'Waiting') return; // 🌟 只處理狀態為 Waiting 的客戶
+
+    const rowNum           = index + 2;
+    const clientURL        = customer['Client_URL'];
+    const industry         = customer['Industry'];
+    const recommendedModel = customer['Recommended_Model'];
+    const category         = customer['Category'] || '';
+    const companyName      = customer['Company_Name'] || 'your company';
+    const contactName  = customer['Contact_Name'] || "";
+    const contactTitle = customer['Contact_Title'] || "";
+    const contactEmail = customer['Contact_Email'] || "";
+    let personaInstruction = "";
+
+if (contactTitle.includes("Product")) {
+  personaInstruction = "Focus on product performance, usability, and workflow impact.";
+} else if (contactTitle.includes("Engineer")) {
+  personaInstruction = "Focus on technical stability, precision, and reliability.";
+} else if (contactTitle.includes("Procurement")) {
+  personaInstruction = "Focus on cost-effectiveness and ROI.";
+} else {
+  personaInstruction = "Focus on practical workflow improvements.";
+}
+    Logger.log(`🔎 正在處理：${companyName} (${clientURL})`);
+
+    // ── 第一層過濾：用 Client_URL 精準比對 ──────────────────
+    let relevantPains = pains.filter(r => r['Client URL'] === clientURL);
+
+    // ── 第二層過濾：沒有資料就用 Industry 撈同產業 ──────────
+    if (relevantPains.length === 0) {
+      relevantPains = pains.filter(r => r['Industry'] === industry);
+      Logger.log(`無精準資料，改用 Industry="${industry}" 過濾，共 ${relevantPains.length} 筆`);
+    }
+
+    // ── 第三層過濾：若 Category 有填，再縮小範圍 ─────────────
+    if (category && relevantPains.length > 0) {
+      const cats     = category.split(',').map(c => c.trim());
+      const filtered = relevantPains.filter(r => cats.some(c => r['Category'].includes(c)));
+      if (filtered.length > 0) relevantPains = filtered;
+    }
+
+    if (relevantPains.length === 0) {
+      Logger.log(`❌ 找不到任何痛點資料，跳過`);
+      customerSheet.getRange(rowNum, statusCol).setValue('No Data');
+      return;
+    }
+
+    // 🌟🌟🌟 狙擊手模式：只取「第一筆」最精準的痛點 🌟🌟🌟
+    const targetPain = relevantPains[0];
+    Logger.log(`🎯 鎖定單一痛點: ${targetPain['Pain'].substring(0, 30)}...`);
+
+    // 組裝單一痛點文字
+    const painContext = `[Target Pain Point]: ${targetPain['Pain']}\n[Our Solution]: ${targetPain['Solution']}`;
+
+    // 產品資料
+    const product = products.find(p => p['Model'] === recommendedModel);
+    const productContext = product
+      ? `Product Model: ${product['product_name']}\nUSP: ${product['Unique Selling Point']}\nBenefits: ${product['Benefits']}\nSpecs: ${product['Specs']}`
+      : '';
+
+    // 🌟🌟🌟 究極 Prompt：明確指示 AI 只針對一個痛點攻擊 🌟🌟🌟
+    // 組裝 productContext
+const prompt = `
+You are an expert B2B Sales Specialist for Kupo Mounting Solution. Your voice is that of a "helpful industry veteran" — someone who has seen it all and gives advice like a trusted peer, not a salesperson.
+
+## Context:
+- Target Company: ${companyName}
+- If contact name is available → use "Hi ${contactName},"
+- Otherwise → use "Hi ${companyName} team,"
+- Target Contact: ${contactName}
+- Contact Role: ${contactTitle}
+- Writing Focus: ${personaInstruction}
+- Target Industry: ${industry}
+- The Single Pain Point: ${painContext}
+${product ? `- Recommended product:
+  - Product Name: ${product['product_name']}
+  - What it does for the customer: ${product['Benefits']}
+  - Its single strongest differentiator: ${product['Unique Selling Point']}` : ''}
+## Core Writing Rules:
+
+0. OPENING LINE:
+   - Start with a natural greeting
+   - Use "Hi [Company Name] team," or "Hello [Company Name] team,"
+   - DO NOT use "Greetings from"
+   - Keep it short and human
+
+1. STRATEGY: Subtly weave in the pain point as a professional observation, not a sales pitch.
+   - AVOID: "I know you have this problem"
+   - USE: "In [Industry], it's common to see..." or "I've noticed that for events like yours..."
+   - If the pain point is specific to a company event, mention it naturally to show you've done your homework.
+
+2. Framework: Use the PAS (Problem-Agitation-Solution) flow strictly in this order:
+   - Problem: The professional observation (1 sentence).
+   - Agitation: Make the consequence feel REAL and SPECIFIC. Name a concrete cost or risk.
+     One vivid, sensory sentence beats two vague ones.
+     EXAMPLE: "A single unlevel floor means re-calibrating instead of capturing — and that 
+     lost time compounds fast when talent availability is fixed."
+   - Solution: 
+     * Lead with what the product DOES FOR THE CUSTOMER, not how it works.
+     * If a product is provided in Context, name it ONCE by product_name only.
+     * Weave in its differentiator as a natural peer observation, not a feature bullet.
+     * STOP after Solution is complete. Do not add a transitional sentence before the CTA.
+     BAD:  "...paired with Super Convi Clamps, adapters, and locking casters..."
+     GOOD: "...most crews I've seen switch to the Super Knuckle — the 130-degree 
+     adjustability means you're not fighting the mount when floor angles change."
+
+3. Perspective: Write from the customer's workflow. Use "You" 3x more than "We".
+
+4. Style:
+   - Aim for 100–140 words. This is a hard limit.
+   - NO: "I hope this finds you well", "revolutionary", "game-changer", or any stacked SKU lists.
+   - The whole email should sound like advice from a peer, not a brochure.
+
+5. CTA: One low-friction question.
+   - Must feel like it was written ONLY for this recipient — not recyclable to anyone else.
+   - BANNED phrases: "faster and more reliable", "adding time to timelines", "exploring options",
+     "a frequent concern", "are you currently".
+   - PATTERN: "Is [specific upcoming scenario from their context] soon enough that 
+     [specific operational concern] matters?"
+   - The question must be answerable with YES or NO.
+
+## Output Requirements:
+- Output the email body ONLY.
+- No subject line, no sign-off, no fluff.
+`.trim();
+
+    // 呼叫 API
+
+    function formatEmailContent(text) {
+  if (!text) return "";
+
+  // 1️⃣ 保留原內容，只切句
+  let sentences = text.split(/(?<=[.?!])\s+/);
+
+  let paragraphs = [];
+  let temp = [];
+
+  sentences.forEach((s, i) => {
+    temp.push(s.trim());
+
+    // 每2句一段（只做這件事）
+    if (temp.length === 2 || i === sentences.length - 1) {
+      paragraphs.push(temp.join(" "));
+      temp = [];
+    }
+  });
+
+  let result = paragraphs.join("\n\n");
+
+  // 2️⃣ CTA 獨立（最後一句）
+  let parts = result.split("\n\n");
+  if (parts.length > 1) {
+    let last = parts.pop();
+    result = parts.join("\n\n") + "\n\n" + last.trim();
+  }
+
+  return result.trim();
+}
+const rawContent = callGemini(prompt);
+const emailContent = formatEmailContent(rawContent);
+
+if (emailContent) {
+  // 1. 寫回試算表
+  customerSheet.getRange(rowNum, emailOutputCol).setValue(emailContent);
+  customerSheet.getRange(rowNum, statusCol).setValue('Done');
+
+  // 2. Gmail 草稿
+  const subject = `Kupo Mounting Solutions for ${companyName}`;
+
+  // 從 Product_Master 抓圖片
+  const imageUrl = product ? product['Image_URL'] : "";
+
+  // 組圖片 HTML（穩定寫法）
+  let imageHtml = "";
+  if (imageUrl && imageUrl !== "") {
+    imageHtml = '<img src="' + imageUrl + '" width="300">';
+  }
+
+  // 組完整 HTML
+  const htmlBody = '<p>' + emailContent.replace(/\n/g, "<br>") + '</p><br>' + imageHtml;
+
+  // 建立 Gmail 草稿
+  GmailApp.createDraft(contactEmail, subject, "", {
+    htmlBody: htmlBody
+  });
+
+  Logger.log(`✅ [${companyName}] 完成，並已產生 Gmail 草稿！`);
+
+} else {
+  customerSheet.getRange(rowNum, statusCol).setValue('Error');
+}
+
+  Logger.log(`✅ [${companyName}] 完成，並已產生 Gmail 草稿！`);
+    
+      customerSheet.getRange(rowNum, statusCol).setValue('Error');
+    
+
+    Utilities.sleep(2000); // 避免 API 頻率限制
+  });
+
+  Logger.log('🎉 全部處理完成！請至 Gmail 草稿匣查看。');
+  SpreadsheetApp.getUi().alert("✅ 發信任務完成！請到 Gmail 草稿匣檢查信件。");
+}
+
+// ============================================================
+// 🤖 Gemini API 呼叫 (防截斷強化版)
+// ============================================================
+function callGemini(prompt) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_API_KEY}`;
+
+  const payload = {
+    contents: [{ parts: [{ text: prompt }] }],
+    generationConfig: { 
+      temperature: 0.7, 
+      maxOutputTokens: 8192 // 🌟 徹底解放輸出字數上限
+    },
+    safetySettings: [ // 🌟 關閉安全審查，避免硬體術語 (Mount, shoot, tight) 被誤擋截斷
+      { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
+      { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_NONE" },
+      { category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold: "BLOCK_NONE" },
+      { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_NONE" }
+    ]
+  };
+
+  try {
+    const res = UrlFetchApp.fetch(url, {
+      method: 'POST',
+      contentType: 'application/json',
+      payload: JSON.stringify(payload),
+      muteHttpExceptions: true // 🌟 避免 404 或伺服器報錯時直接當機
+    });
+    
+    const data = JSON.parse(res.getContentText());
+    
+    if (data.error) {
+       Logger.log(`❌ API 拒絕請求: ${data.error.message}`);
+       return null;
+    }
+
+    const candidate = data.candidates[0];
+    
+    if (candidate.finishReason !== 'STOP') {
+       Logger.log(`⚠️ 警告：生成被強制中斷，原因：${candidate.finishReason}`);
+    }
+    
+    return candidate.content.parts[0].text.trim();
+  } catch (e) {
+    Logger.log(`❌ 執行錯誤: ${e}`);
+    return null;
+  }
+}
+
+// ============================================================
+// 🛠️ 工具：試算表轉 object array
+// ============================================================
+function sheetToObjects(sheet) {
+  const values  = sheet.getDataRange().getValues();
+  const headers = values[0];
+  return values.slice(1).map(row => {
+    const obj = {};
+    headers.forEach((h, i) => obj[h] = row[i]);
+    return obj;
+  });
+}
+function formatEmailContent(text) {
+  if (!text) return "";
+
+  let sentences = text.split(/(?<=[.?!])\s+/);
+
+  let paragraphs = [];
+  let temp = [];
+
+  sentences.forEach((s, i) => {
+    temp.push(s.trim());
+
+    if (temp.length === 2 || i === sentences.length - 1) {
+      paragraphs.push(temp.join(" "));
+      temp = [];
+    }
+  });
+
+  let result = paragraphs.join("\n\n");
+
+  let parts = result.split("\n\n");
+  if (parts.length > 1) {
+    let last = parts.pop();
+    result = parts.join("\n\n") + "\n\n" + last.trim();
+  }
+
+  return result.trim();
+}
